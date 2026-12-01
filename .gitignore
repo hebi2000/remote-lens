@@ -1,0 +1,16 @@
+node_modules/
+dist/
+src-tauri/target/
+tools/
+test-results/
+playwright-report/
+*.local
+artifacts/
+release/
+src-tauri/gen/
+.env
+.env.*
+*.pem
+*.key
+profiles.json
+known-hosts.json
