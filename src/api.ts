@@ -5,7 +5,10 @@ export const desktop = isTauri();
 export class RemoteBackend implements Backend {
   generation = 0;
   constructor(public id: string) {}
-  list(path: string): Promise<FileEntry[]> { return invoke('list_dir', { id: this.id, path }); }
+  list(path:string, generation:number, offset:number): Promise<{entries:FileEntry[];done:boolean}> {
+    return invoke('list_dir', {id:this.id, path, generation, first:offset===0});
+  }
+  async closeDir(generation:number) {await invoke('close_dir',{id:this.id,generation});}
   stat(path: string): Promise<FileEntry> { return invoke('stat_file', { id: this.id, path }); }
   async read(path: string, offset: number, length: number, signal?: AbortSignal): Promise<ArrayBuffer> {
     checkAbort(signal);
@@ -45,7 +48,12 @@ export class DemoBackend implements Backend {
   }
   add(file: File) { const path = '/local/' + file.name; this.local.set(path, file); return this.entry(path, file); }
   entry(path: string, file: File): FileEntry { return {name:file.name,path,size:file.size,modified:file.lastModified/1000,isDir:false,isLink:false}; }
-  async list(path: string) {
+  async closeDir(_generation:number) {}
+  async list(path:string,_generation:number,offset:number) {
+    const all=await this.listLocal(path);
+    return {entries:all.slice(offset,offset+100),done:offset+100>=all.length};
+  }
+  private async listLocal(path: string) {
     path = normalizePath(path);
     if (path === '/local') return [...this.local].map(([p,f])=>this.entry(p,f));
     if (!['/demo','/demo/imagery','/demo/scripts','/'].includes(path)) throw Error('示例目录不存在');

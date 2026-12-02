@@ -1,3 +1,4 @@
+import { DirectoryList } from './directory';
 import './style.css';
 import 'highlight.js/styles/github-dark.css';
 import { invoke } from '@tauri-apps/api/core';
@@ -10,6 +11,7 @@ import DOMPurify from 'dompurify';
 import { desktop, RemoteBackend, DemoBackend, loadProfiles, saveProfiles } from './api';
 import { RasterView } from './raster-view';
 import { validateImageDimensions } from './image-meta';
+import { HTML_LIMIT, showHtml } from './html-preview';
 import type { Backend, FileEntry, Profile, RasterFrame, RasterInfo } from './types';
 import { escapeHtml as esc, formatBytes, fileKind, extension, normalizePath, parentPath, errorText } from './utils';
 
@@ -23,13 +25,13 @@ let activeProfileId: string | undefined;
 const sessions = new Map<string, {backend: Backend; name: string; home: string; path: string; history: string[]; index: number}>();
 let currentPath = '/';
 let homePath = '/';
-let entries: FileEntry[] = [];
+
 let selected: FileEntry | undefined;
 let history: string[] = [];
 let historyIndex = -1;
 let directoryRequest = 0;
 let previewRequest = 0;
-let listPage = 0;
+
 let raster: RasterView | undefined;
 let previewAbort = new AbortController();
 let blobUrls: string[] = [];
@@ -66,41 +68,81 @@ function renderProfiles() {
   $('#profiles').querySelectorAll<HTMLButtonElement>('[data-edit]').forEach(button=>button.onclick=()=>connectionDialog(profiles.find(p=>p.id===button.dataset.edit)));
   paintIcons();
 }
-let showHidden=false, sortBy:'name'|'size'='name';
-function filtered() {const query=$<HTMLInputElement>('#filter').value.toLocaleLowerCase();return entries.filter(e=>(showHidden||!e.name.startsWith('.'))&&e.name.toLocaleLowerCase().includes(query)).sort((a,b)=>Number(b.isDir)-Number(a.isDir)||(sortBy==='size'?b.size-a.size:a.name.localeCompare(b.name,undefined,{numeric:true})));}
-function renderFiles() {
-  const files=filtered(),pageSize=300;listPage=Math.min(listPage,Math.max(0,Math.ceil(files.length/pageSize)-1));
-  $('#folder-count').textContent=`${files.length} 项`;
-  $('#file-list').innerHTML=files.slice(listPage*pageSize,(listPage+1)*pageSize).map(e=>`<button role="option" aria-selected="${selected?.path===e.path}" class="file-row ${selected?.path===e.path?'selected':''}" data-path="${esc(e.path)}" title="${esc(e.name)}"><span class="file-type ${e.isDir?'folder':fileKind(e.name)}">${icon(iconFor(e))}</span><span class="file-name">${esc(e.name)}${e.isLink?' ↗':''}</span><span class="file-size">${e.isDir?'—':formatBytes(e.size)}</span></button>`).join('')||'<div class="file-empty">此目录没有匹配的文件</div>';
-  $('#file-list').querySelectorAll<HTMLButtonElement>('[data-path]').forEach(b=>{
-    const entry=entries.find(e=>e.path===b.dataset.path)!;
-    b.onclick=()=>{if(entry.isDir){selected=entry;$('#file-list').querySelectorAll('[role=option]').forEach(row=>{const active=(row as HTMLElement).dataset.path===entry.path;row.classList.toggle('selected',active);row.setAttribute('aria-selected',String(active));});}else void preview(entry);};
-    b.ondblclick=()=>{if(entry.isDir)void navigate(entry.path);};
-    b.onkeydown=e=>{if(entry.isDir&&e.key==='Enter'){e.preventDefault();void navigate(entry.path);}};
-  });
-  $('#list-pager').innerHTML=files.length>pageSize?`<button id="list-prev" ${listPage===0?'disabled':''}>上一页</button><span>${listPage+1} / ${Math.ceil(files.length/pageSize)}</span><button id="list-next" ${(listPage+1)*pageSize>=files.length?'disabled':''}>下一页</button>`:'';
-  if($('#list-prev'))$('#list-prev').onclick=()=>{listPage--;renderFiles();};if($('#list-next'))$('#list-next').onclick=()=>{listPage++;renderFiles();};
+let showHidden = false;
+const iconsForRows = new Map<string,string>();
+const iconCache = document.createElement('span');
+iconCache.hidden = true;
+document.body.append(iconCache);
+for (const name of ['folder','file-image','file-code','file']) {
+  iconCache.innerHTML = icon(name);
+  paintIcons();
+  iconsForRows.set(name,iconCache.innerHTML);
+}
+iconCache.remove();
+const listing = new DirectoryList($('#file-list'),$('#folder-count'),$('#list-pager'),files=>files.map(entry=>{
+  const path=esc(entry.path),active=selected?.path===entry.path;
+  return '<button role="option" aria-selected="'+active+'" class="file-row '+(active?'selected':'')+'" data-path="'+path+'" title="'+esc(entry.name)+'"><span class="file-type '+(entry.isDir?'folder':fileKind(entry.name))+'">'+iconsForRows.get(iconFor(entry))+'</span><span class="file-name">'+esc(entry.name)+(entry.isLink?' ↗':'')+'</span><span class="file-size">'+(entry.isDir?'—':formatBytes(entry.size))+'</span></button>';
+}).join(''), renderTree, toast, () => void navigate(currentPath, history[historyIndex] !== currentPath));
+
+function renderTree() {
+  const tree=$('#tree');
+  tree.innerHTML='<button data-nav="'+esc(homePath)+'">'+icon('home')+'主目录</button><button data-nav="'+esc(parentPath(currentPath))+'">'+icon('arrow-up')+'上一级</button><div class="tree-path">'+esc(currentPath)+'</div>';
+  let shown=0;
+  for(const entry of listing.folders){
+    if(!showHidden && entry.name.startsWith('.'))continue;
+    const button=document.createElement('button');
+    button.dataset.nav=entry.path;button.title=entry.path;
+    button.innerHTML=iconsForRows.get('folder')+'<span>'+esc(entry.name)+'</span>';
+    tree.append(button);
+    if(++shown===80)break;
+  }
   paintIcons();
 }
-async function navigate(path:string, push=true) {
-  if(!backend)return;const request=++directoryRequest;path=normalizePath(path,currentPath);status('正在读取目录…');
-  try {const result=await backend.list(path);if(request!==directoryRequest)return;entries=result;currentPath=path;listPage=0;
-    if(push){history=history.slice(0,historyIndex+1);history.push(path);historyIndex=history.length-1;}
-    $<HTMLInputElement>('#path').value=path;$<HTMLInputElement>('#filter').value='';
+$('#tree').onclick=e=>{
+  const path=(e.target as HTMLElement).closest<HTMLElement>('[data-nav]')?.dataset.nav;
+  if(path)void navigate(path);
+};
+function markSelected(file:FileEntry){
+  selected=file;
+  $('#file-list').querySelectorAll<HTMLElement>('[data-path]').forEach(row=>{
+    const active=row.dataset.path===file.path;
+    row.classList.toggle('selected',active);row.setAttribute('aria-selected',String(active));
+  });
+}
+function rowEntry(event:Event){
+  const path=(event.target as HTMLElement).closest<HTMLElement>('[data-path]')?.dataset.path;
+  return path ? listing.lookup(path) : undefined;
+}
+$('#file-list').onclick=e=>{const file=rowEntry(e);if(file){if(file.isDir)markSelected(file);else void preview(file);}};
+$('#file-list').ondblclick=e=>{const file=rowEntry(e);if(file?.isDir)void navigate(file.path);};
+$('#file-list').onkeydown=e=>{const file=rowEntry(e);if(e.key==='Enter' && file?.isDir){e.preventDefault();void navigate(file.path);}};
+async function navigate(path:string,push=true){
+  if(!backend)return;
+  const request=++directoryRequest;
+  currentPath=normalizePath(path,currentPath);
+  $<HTMLInputElement>('#path').value=currentPath;
+  $<HTMLInputElement>('#filter').value='';
+  status('正在读取目录…');
+  try{
+    const loading=listing.open(backend,currentPath);
+    renderTree();
+    await loading;
+    if(request!==directoryRequest)return;
+    if(push){history=history.slice(0,historyIndex+1);history.push(currentPath);historyIndex=history.length-1;}
     for(const id of ['up','refresh','path'])$<HTMLButtonElement>('#'+id).disabled=false;
-    $<HTMLButtonElement>('#back').disabled=historyIndex<=0;$<HTMLButtonElement>('#forward').disabled=historyIndex>=history.length-1;
-    $('#tree').innerHTML=`<button data-nav="${esc(homePath)}">${icon('home')}主目录</button><button data-nav="${esc(parentPath(path))}">${icon('arrow-up')}上一级</button><div class="tree-path">${esc(path)}</div>`+result.filter(e=>e.isDir&&(showHidden||!e.name.startsWith('.'))).slice(0,80).map(e=>`<button data-nav="${esc(e.path)}" title="${esc(e.path)}">${icon('folder')}<span>${esc(e.name)}</span></button>`).join('');
-    $('#tree').querySelectorAll<HTMLButtonElement>('[data-nav]').forEach(b=>b.onclick=()=>void navigate(b.dataset.nav!));renderFiles();status('目录已加载');
-  } catch(e){if(request===directoryRequest){status('目录读取失败');toast(errorText(e));}}
+    $<HTMLButtonElement>('#back').disabled=historyIndex<=0;
+    $<HTMLButtonElement>('#forward').disabled=historyIndex>=history.length-1;
+    status('目录已加载');
+  }catch(e){if(request===directoryRequest){status('目录读取失败');toast(errorText(e));}}
 }
 async function cleanupPreview() {
   previewAbort.abort();previewAbort=new AbortController();raster?.destroy();raster=undefined;
   blobUrls.forEach(URL.revokeObjectURL);blobUrls=[];
   if(backend)await backend.cancel().catch(()=>{});
 }
-async function preview(file:FileEntry) {
+async function preview(file:FileEntry, source=false, encoding='utf-8') {
   const request=++previewRequest;await cleanupPreview();if(request!==previewRequest||!backend)return;
-  selected=file;renderFiles();$('#file-title').textContent=file.name;$('#file-subtitle').textContent=`${formatBytes(file.size)} · ${file.path}`;$('#file-icon').innerHTML=icon(iconFor(file));
+  markSelected(file);$('#file-title').textContent=file.name;$('#file-subtitle').textContent=`${formatBytes(file.size)} · ${file.path}`;$('#file-icon').innerHTML=icon(iconFor(file));
   for(const id of ['copy-path','download','previous-file','next-file'])$<HTMLButtonElement>('#'+id).disabled=false;
   $('#raster-panel').hidden=true;$('#preview-toolbar').hidden=true;$('#preview-body').innerHTML='';message('');busy(true);paintIcons();
   const kind=fileKind(file.name);
@@ -109,7 +151,20 @@ async function preview(file:FileEntry) {
       $('#preview-body').innerHTML='<div class="canvas-stage"><canvas id="raster-canvas" aria-label="遥感影像预览"></canvas><div id="raster-location" class="image-caption"></div></div>';
       raster=new RasterView(backend,file,rasterControls,drawRaster,showError,busy);
     } else if(kind==='image')await previewImage(file,request);
-    else if(kind==='code'||kind==='markdown'){textOffset=0;textDecoder=new TextDecoder('utf-8');markdownMode=kind==='markdown';await previewText(request);}
+    else if(isHtml(file) && !source && file.size<=HTML_LIMIT){
+      const signal=previewAbort.signal;
+      $('#preview-toolbar').hidden=false;
+      $('#preview-toolbar').innerHTML='<div class="segmented"><button class="active">网页预览</button><button id="source-mode">源码</button></div><select id="encoding" aria-label="文本编码"><option value="utf-8">UTF-8</option><option value="gb18030">GB18030</option><option value="utf-16le">UTF-16 LE</option></select>';
+      const select=$<HTMLSelectElement>('#encoding');
+      select.value=encoding;
+      select.onchange=()=>void preview(file,false,select.value);
+      $('#source-mode').onclick=()=>void preview(file,true,encoding);
+      const bytes=await backend.read(file.path,0,file.size,signal);
+      if(request!==previewRequest)return;
+      await showHtml($('#preview-body'),backend,file.path,new TextDecoder(encoding).decode(bytes),signal);
+      if(request===previewRequest)busy(false);
+    }
+    else if(kind==='code'||kind==='markdown'){textOffset=0;textDecoder=new TextDecoder(encoding);markdownMode=kind==='markdown';await previewText(request);}
     else {busy(false);$('#preview-body').innerHTML=`<div class="empty-preview">${icon('file')}<h2>此文件暂不支持预览</h2><p>可以下载到本地后打开。</p><button id="unsupported-download">下载文件</button></div>`;$('#unsupported-download').onclick=downloadSelected;paintIcons();}
   }catch(e){if(request===previewRequest&&!previewAbort.signal.aborted)showError(e);}
 }
@@ -166,6 +221,7 @@ async function previewImage(file:FileEntry,request:number) {
   $('#image-in').onclick=()=>{imageScale=Math.min(8,imageScale*1.5);resize();};$('#image-out').onclick=()=>{imageScale=Math.max(.02,imageScale/1.5);resize();};$('#image-fit').onclick=()=>{imageScale=fit();resize();};$('#image-actual').onclick=()=>{imageScale=1;resize();};
   imageScale=fit();resize();let drag:[number,number,number,number]|undefined;stage.onpointerdown=e=>{drag=[e.clientX,e.clientY,stage.scrollLeft,stage.scrollTop];stage.setPointerCapture(e.pointerId);};stage.onpointermove=e=>{if(drag){stage.scrollLeft=drag[2]+drag[0]-e.clientX;stage.scrollTop=drag[3]+drag[1]-e.clientY;}};stage.onpointerup=()=>{drag=undefined;};paintIcons();busy(false);
 }
+function isHtml(file:FileEntry){return ['html','htm'].includes(extension(file.name));}
 async function previewText(request:number) {
   if(!selected||!backend)return;const start=textOffset;const chunk=await backend.read(selected.path,start,Math.min(256*1024,selected.size-start),previewAbort.signal);if(request!==previewRequest)return;
   textOffset+=chunk.byteLength;rawText=textDecoder.decode(chunk,{stream:textOffset<selected.size});
@@ -178,9 +234,17 @@ async function previewText(request:number) {
   $('#text-search').oninput=()=>{const query=$<HTMLInputElement>('#text-search').value;markdownMode=false;drawCode(query);};
   message(selected.size>256*1024?`分段查看：${formatBytes(start)}–${formatBytes(textOffset)} / ${formatBytes(selected.size)}。大文件每次读取 256 KiB。`:'');
   await renderText(request);busy(false);
+  if(request===previewRequest && selected && isHtml(selected)){
+    const file=selected;
+    if(file.size>HTML_LIMIT){message('HTML 超过 4 MiB，当前按 256 KiB 分段显示源码。');return;}
+    const button=document.createElement('button');
+    button.textContent='网页预览';
+    button.onclick=()=>void preview(file,false,textDecoder.encoding);
+    $('#source-mode').before(button);
+  }
 }
 function drawCode(query='') {
-  const lang:Record<string,string>={py:'python',html:'xml',htm:'xml',md:'markdown',yml:'yaml',sh:'bash',ts:'typescript',js:'javascript',rs:'rust'};
+  const lang:Record<string,string>={py:'python',html:'xml',htm:'xml',md:'markdown',yml:'yaml',sh:'bash',ts:'typescript',js:'javascript',rs:'rust',jsonl:'json',ndjson:'json'};
   const ext=extension(selected!.name),language=lang[ext]??ext;
   let html=esc(rawText);
   if(query){const escaped=esc(query);html=html.split(escaped).join(`<mark>${escaped}</mark>`);}
@@ -214,23 +278,23 @@ async function downloadSelected() {
   }
 }
 async function setBackend(next:Backend,name:string,home:string,profileId?:string) {
-  ++previewRequest;++directoryRequest;
+  ++previewRequest;++directoryRequest;listing.close();
   if(activeProfileId&&backend){const previous=sessions.get(activeProfileId);if(previous){previous.path=currentPath;previous.history=[...history];previous.index=historyIndex;}}
   await cleanupPreview();
   if(backend&&backend!==next&&!activeProfileId)await backend.disconnect().catch(()=>{});
   let restored=profileId?sessions.get(profileId):undefined;
   if(restored&&restored.backend!==next){await restored.backend.disconnect().catch(()=>{});sessions.delete(profileId!);restored=undefined;}
-  backend=next;activeProfileId=profileId;selected=undefined;entries=[];currentPath=home;homePath=home;
+  backend=next;activeProfileId=profileId;selected=undefined;currentPath=home;homePath=home;
   history=restored?[...restored.history]:[];historyIndex=restored?.index??-1;
   if(profileId&&!restored)sessions.set(profileId,{backend:next,name,home,path:home,history:[],index:-1});
   $('#preview-body').innerHTML='<div class="empty-preview"><h2>选择文件预览</h2></div>';
   $('#preview-toolbar').hidden=true;$('#raster-panel').hidden=true;message('');busy(false);
   $('#file-title').textContent='文件预览';$('#file-subtitle').textContent=name;
   for(const id of ['copy-path','download','previous-file','next-file'])$<HTMLButtonElement>('#'+id).disabled=true;
-  $('#connection-state').innerHTML=`<span class="status-dot online"></span>${esc(name)}`;$('#disconnect').hidden=false;renderProfiles();renderFiles();
+  $('#connection-state').innerHTML=`<span class="status-dot online"></span>${esc(name)}`;$('#disconnect').hidden=false;renderProfiles();
   await navigate(restored?.path??home,!restored||history.length===0);
 }
-async function demo() {await setBackend(new DemoBackend(),'示例模式 · 合成测试数据','/demo');await navigate('/demo/imagery');const file=entries.find(e=>e.name==='multiband.tif');if(file)await preview(file);}
+async function demo() {await setBackend(new DemoBackend(),'示例模式 · 合成测试数据','/demo');await navigate('/demo/imagery');const file=listing.all.find(e=>e.name==='multiband.tif');if(file)await preview(file);}
 function connectionDialog(existing?:Profile) {
   const p=existing??{id:crypto.randomUUID(),name:'',host:'',port:22,username:'',auth:'password',keyPath:'',startPath:''};
   const dialog=$<HTMLDialogElement>('#connection-dialog');
@@ -264,13 +328,18 @@ function connectionDialog(existing?:Profile) {
 $('#connect-new').onclick=$('#add-server').onclick=()=>connectionDialog();$('#welcome-connect').onclick=()=>connectionDialog();$('#demo').onclick=$('#welcome-demo').onclick=()=>void demo().catch(e=>toast(errorText(e)));
 $('#path-form').onsubmit=e=>{e.preventDefault();void navigate($<HTMLInputElement>('#path').value);};$('#refresh').onclick=()=>void navigate(currentPath,false);$('#up').onclick=()=>void navigate(parentPath(currentPath));
 $('#back').onclick=()=>{if(historyIndex>0)void navigate(history[--historyIndex],false);};$('#forward').onclick=()=>{if(historyIndex<history.length-1)void navigate(history[++historyIndex],false);};
-$('#filter').oninput=()=>{listPage=0;renderFiles();};$('#hidden-toggle').onclick=()=>{showHidden=!showHidden;$('#hidden-toggle').setAttribute('aria-pressed',String(showHidden));renderFiles();};$('#sort-name').onclick=()=>{sortBy='name';renderFiles();};$('#sort-size').onclick=()=>{sortBy='size';renderFiles();};
+const filterBox=$<HTMLInputElement>('#filter');
+filterBox.oninput=()=>listing.filter(filterBox.value,showHidden);
+filterBox.onkeydown=e=>{if(e.key==='Enter')void listing.scan();};
+$('#hidden-toggle').onclick=()=>{showHidden=!showHidden;$('#hidden-toggle').setAttribute('aria-pressed',String(showHidden));listing.filter(filterBox.value,showHidden);};
+$('#sort-name').onclick=()=>listing.order('name');
+$('#sort-size').onclick=()=>listing.order('size');
 $('#copy-path').onclick=()=>{if(selected)void navigator.clipboard.writeText(selected.path).then(()=>toast('已复制文件路径'));};$('#download').onclick=()=>void downloadSelected().catch(e=>toast(errorText(e)));
-function adjacent(step:number){const files=filtered().filter(e=>!e.isDir&&['raster','image'].includes(fileKind(e.name)));const index=files.findIndex(e=>e.path===selected?.path);if(files[index+step])void preview(files[index+step]);}
+function adjacent(step:number){const files=listing.visible.filter(e=>!e.isDir&&['raster','image'].includes(fileKind(e.name)));const index=files.findIndex(e=>e.path===selected?.path);if(files[index+step])void preview(files[index+step]);}
 $('#previous-file').onclick=()=>adjacent(-1);$('#next-file').onclick=()=>adjacent(1);
 $('#local-open').onclick=()=>$<HTMLInputElement>('#local-input').click();
-$('#local-input').onchange=async()=>{const files=[...($<HTMLInputElement>('#local-input').files??[])];if(!files.length)return;const local=new DemoBackend();files.forEach(f=>local.add(f));await setBackend(local,'本地文件 · 无远程连接','/local');await preview(entries[0]);};
-$('#disconnect').onclick=async()=>{++previewRequest;++directoryRequest;await cleanupPreview();await backend?.disconnect().catch(()=>{});if(activeProfileId)sessions.delete(activeProfileId);activeProfileId=undefined;backend=undefined;renderProfiles();selected=undefined;entries=[];$('#disconnect').hidden=true;$('#connection-state').innerHTML='<span class="status-dot"></span>未连接';$('#preview-body').innerHTML='<div class="empty-preview"><h2>连接已断开</h2><p>从左侧选择服务器重新连接。</p></div>';$('#preview-toolbar').hidden=true;$('#raster-panel').hidden=true;message('');renderFiles();status('连接已断开');};
+$('#local-input').onchange=async()=>{const files=[...($<HTMLInputElement>('#local-input').files??[])];if(!files.length)return;const local=new DemoBackend();files.forEach(f=>local.add(f));await setBackend(local,'本地文件 · 无远程连接','/local');if(listing.all[0])await preview(listing.all[0]);};
+$('#disconnect').onclick=async()=>{++previewRequest;++directoryRequest;listing.close();await cleanupPreview();await backend?.disconnect().catch(()=>{});if(activeProfileId)sessions.delete(activeProfileId);activeProfileId=undefined;backend=undefined;renderProfiles();selected=undefined;$('#disconnect').hidden=true;$('#connection-state').innerHTML='<span class="status-dot"></span>未连接';$('#preview-body').innerHTML='<div class="empty-preview"><h2>连接已断开</h2><p>从左侧选择服务器重新连接。</p></div>';$('#preview-toolbar').hidden=true;$('#raster-panel').hidden=true;message('');status('连接已断开');};
 window.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='l'){e.preventDefault();$('#path').focus();}if(e.key==='Escape'&&raster){void cleanupPreview();busy(false);message('预览已停止，重新选择文件可再次打开。');}});
 profiles=await loadProfiles().catch(()=>[]);renderProfiles();paintIcons();
 if(new URLSearchParams(location.search).get('demo')==='1')void demo().catch(e=>toast(errorText(e)));

@@ -1,7 +1,8 @@
 export interface Profile { id: string; name: string; host: string; port: number; username: string; auth: 'password' | 'key' | 'agent'; keyPath: string; startPath: string }
 export interface FileEntry { name: string; path: string; size: number; modified: number; isDir: boolean; isLink: boolean }
 export interface Backend {
-  list(path: string): Promise<FileEntry[]>;
+  list(path: string, generation: number, offset: number): Promise<{entries:FileEntry[];done:boolean}>;
+  closeDir(generation:number): Promise<void>;
   stat(path: string): Promise<FileEntry>;
   read(path: string, offset: number, length: number, signal?: AbortSignal): Promise<ArrayBuffer>;
   cancel(): Promise<void>;

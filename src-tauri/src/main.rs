@@ -25,8 +25,8 @@ struct Entry { name: String, path: String, size: u64, modified: u64, is_dir: boo
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Connection { id: String, home: String }
-struct Remote { _session: Session, sftp: Sftp, files: HashMap<String, ssh2::File>, file_generation: u64 }
-struct Active { remote: Mutex<Remote>, generation: AtomicU64, bytes: AtomicU64, closed: AtomicBool }
+struct Remote { _session: Session, sftp: Sftp, files: HashMap<String, ssh2::File>, file_generation: u64, directory: Option<(u64, ssh2::File)> }
+struct Active { directory_generation: AtomicU64, remote: Mutex<Remote>, generation: AtomicU64, bytes: AtomicU64, closed: AtomicBool }
 #[derive(Default)]
 struct AppState { sessions: Mutex<HashMap<String, Arc<Active>>>, downloads: Mutex<HashMap<String, Arc<AtomicBool>>> }
 
@@ -97,10 +97,10 @@ async fn connect(app: tauri::AppHandle, state: State<'_, AppState>, login: Login
         let sftp = session.sftp().map_err(err)?;
         let home = sftp.realpath(Path::new(".")).map_err(err)?.to_string_lossy().to_string();
         known.insert(host_id(p), login.fingerprint); save_json(&known_path, &known)?;
-        Ok((Remote { _session: session, sftp, files: HashMap::new(), file_generation: 0 }, home))
+        Ok((Remote { _session: session, sftp, files: HashMap::new(), file_generation: 0, directory: None }, home))
     }).await?;
     let id = uuid::Uuid::new_v4().to_string();
-    state.sessions.lock().map_err(err)?.insert(id.clone(), Arc::new(Active { remote: Mutex::new(remote), generation: AtomicU64::new(0), bytes: AtomicU64::new(0), closed: AtomicBool::new(false) }));
+    state.sessions.lock().map_err(err)?.insert(id.clone(), Arc::new(Active { directory_generation: AtomicU64::new(0), remote: Mutex::new(remote), generation: AtomicU64::new(0), bytes: AtomicU64::new(0), closed: AtomicBool::new(false) }));
     Ok(Connection { id, home })
 }
 #[tauri::command]
@@ -114,20 +114,50 @@ fn set_generation(state: State<'_, AppState>, id: String, generation: u64) -> Re
 }
 #[tauri::command]
 fn transfer_bytes(state: State<'_, AppState>, id: String) -> Result<u64> { Ok(get_active(&state, &id)?.bytes.load(Ordering::Relaxed)) }
+#[derive(Serialize)]
+struct DirectoryPage { entries: Vec<Entry>, done: bool }
+
 #[tauri::command]
-async fn list_dir(state: State<'_, AppState>, id: String, path: String) -> Result<Vec<Entry>> {
+async fn close_dir(state: State<'_, AppState>, id: String, generation: u64) -> Result<()> {
     let active = get_active(&state, &id)?;
+    active.directory_generation.fetch_max(generation + 1, Ordering::SeqCst);
     blocking(move || {
-        let remote = active.remote.lock().map_err(err)?;
+        let mut remote = active.remote.lock().map_err(err)?;
+        if remote.directory.as_ref().map(|(g, _)| *g) == Some(generation) { remote.directory.take(); }
+        Ok(())
+    }).await
+}
+#[tauri::command]
+async fn list_dir(state: State<'_, AppState>, id: String, path: String, generation: u64, first: bool) -> Result<DirectoryPage> {
+    let active = get_active(&state, &id)?;
+    if first { active.directory_generation.fetch_max(generation, Ordering::SeqCst); }
+    blocking(move || read_directory(&active, &path, generation, first)).await
+}
+fn read_directory(active: &Active, path: &str, generation: u64, first: bool) -> Result<DirectoryPage> {
+        let mut remote = active.remote.lock().map_err(err)?;
         if active.closed.load(Ordering::SeqCst) { return Err("连接已断开".into()); }
-        let mut dir = remote.sftp.opendir(Path::new(&path)).map_err(err)?;
+        let is_current = || active.directory_generation.load(Ordering::SeqCst) == generation && !active.closed.load(Ordering::SeqCst);
+        if !is_current() { return Err("目录读取已取消".into()); }
+        let mut dir = if first {
+            remote.directory.take();
+            remote.sftp.opendir(Path::new(&path)).map_err(err)?
+        } else {
+            match remote.directory.take() {
+                Some((g, handle)) if g == generation => handle,
+                _ => return Err("目录游标已关闭，请刷新".into())
+            }
+        };
         let mut entries = Vec::new();
         loop {
+            if !is_current() { return Err("目录读取已取消".into()); }
+            if entries.len() == 100 {
+                remote.directory = Some((generation, dir));
+                return Ok(DirectoryPage { entries, done: false });
+            }
             match dir.readdir() {
                 Ok((name, mut stat)) => {
                     let name = name.to_string_lossy().to_string();
                     if name == "." || name == ".." { continue; }
-                    if entries.len() >= 50_000 { return Err("目录超过 50,000 项，请输入更具体的子目录路径".into()); }
                     let full = format!("{}/{}", path.trim_end_matches('/'), name);
                     let is_link = stat.perm.map(|p| p & 0o170000 == 0o120000).unwrap_or(false);
                     if is_link { if let Ok(target) = remote.sftp.stat(Path::new(&full)) { stat = target; } }
@@ -137,8 +167,47 @@ async fn list_dir(state: State<'_, AppState>, id: String, path: String) -> Resul
                 Err(e) => return Err(err(e)),
             }
         }
-        Ok(entries)
-    }).await
+        Ok(DirectoryPage { entries, done: true })
+}
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    #[test]
+    fn paged_loopback_sftp() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/native-smoke.cjs");
+        let mut server = Command::new("node").arg(script).arg("--serve")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let port: u16 = BufReader::new(server.stdout.take().unwrap()).lines()
+            .next().unwrap().unwrap().parse().unwrap();
+        let session = handshake("127.0.0.1", port).unwrap();
+        session.userauth_password("viewer", "fixture-only").unwrap();
+        let sftp = session.sftp().unwrap();
+        let remote = Remote { _session: session, sftp, files: HashMap::new(), file_generation: 0, directory: None };
+        let active = Active { directory_generation: AtomicU64::new(1), remote: Mutex::new(remote),
+            generation: AtomicU64::new(0), bytes: AtomicU64::new(0), closed: AtomicBool::new(false) };
+        let start = Instant::now();
+        let mut page = read_directory(&active, "/photos", 1, true).unwrap();
+        println!("SFTP first 100 entries: {:?}", start.elapsed());
+        assert_eq!(page.entries.len(), 100);
+        let mut names = HashSet::new();
+        loop {
+            for entry in page.entries { assert!(names.insert(entry.name)); }
+            if page.done { break; }
+            page = read_directory(&active, "/photos", 1, false).unwrap();
+        }
+        println!("SFTP complete directory: {:?}", start.elapsed());
+        assert_eq!(names.len(), 50_000);
+        for i in 0..50_000 { assert!(names.contains(&format!("frame-{i:05}.jpg"))); }
+        assert!(active.remote.lock().unwrap().directory.is_none());
+        drop(active);
+        drop(server.stdin.take());
+        assert!(server.wait().unwrap().success());
+    }
 }
 #[tauri::command]
 async fn stat_file(state: State<'_, AppState>, id: String, path: String) -> Result<Entry> {
@@ -219,6 +288,6 @@ async fn download_file(app: tauri::AppHandle, state: State<'_, AppState>, id: St
 
 fn main() {
     tauri::Builder::default().plugin(tauri_plugin_dialog::init()).manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![load_profiles, save_profiles, probe_host, connect, disconnect, list_dir, stat_file, set_generation, transfer_bytes, read_range, download_file, cancel_download])
+        .invoke_handler(tauri::generate_handler![load_profiles, save_profiles, probe_host, connect, disconnect, list_dir, close_dir, stat_file, set_generation, transfer_bytes, read_range, download_file, cancel_download])
         .run(tauri::generate_context!()).expect("Remote Lens failed to start");
 }

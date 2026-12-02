@@ -17,7 +17,7 @@ test('PNG preview and directory filtering',async({page})=>{
 });
 test('Python syntax, HTML source, Markdown and relative images',async({page})=>{
   await page.goto('/?demo=1');await page.locator('#path').fill('/demo/scripts');await page.locator('#path').press('Enter');await page.getByRole('option',{name:/analyze.py/}).click();await expect(page.locator('.code-view')).toContainText('import rasterio');await expect(page.locator('.hljs-keyword').first()).toBeVisible();
-  await page.getByRole('option',{name:/index.html/}).click();await expect(page.locator('.code-view')).toContainText('<!doctype html>');
+  await page.getByRole('option',{name:/index.html/}).click();await expect(page.frameLocator('.html-report').locator('h1')).toHaveText('Remote Lens');await page.locator('#source-mode').click();await expect(page.locator('.code-view')).toContainText('<!doctype html>');
   await page.locator('#path').fill('/demo');await page.locator('#path').press('Enter');await page.getByRole('option',{name:/README.md/}).click();await expect(page.locator('.markdown-view h1')).toHaveText('Remote Lens 示例数据');await expect(page.locator('.markdown-view img')).toHaveJSProperty('naturalWidth',640);
 });
 test('BigTIFF local file',async({page})=>{

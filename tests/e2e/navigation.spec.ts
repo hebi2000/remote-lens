@@ -16,7 +16,7 @@ test('two connected servers switch without logging in again and restore folders'
       if(cmd==='load_profiles')return profiles;
       if(cmd==='probe_host')return {fingerprint:'SHA256:test',knownFingerprint:'SHA256:test'};
       if(cmd==='connect')return {id:args.login.profile.id,home:'/home/'+args.login.profile.id};
-      if(cmd==='list_dir')return [{name:'child',path:args.path+'/child',isDir:true,isLink:false,size:0,modified:0}];
+      if(cmd==='list_dir')return {done:true,entries:[{name:'child',path:args.path+'/child',isDir:true,isLink:false,size:0,modified:0}]};
       if(cmd==='set_generation'&&args.id==='A')throw Error('old connection lost');
       return null;
     }};

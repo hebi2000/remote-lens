@@ -4,7 +4,7 @@
 
 ## 使用
 
-1. 在 [v0.1.1 下载页](https://github.com/hebi2000/remote-lens/releases/tag/v0.1.1) 获取 Windows 安装包 `Remote-Lens-0.1.1-x64-setup.exe` 或免安装程序 `Remote-Lens-0.1.1.exe`。
+1. 在 [v0.1.4 下载页](https://github.com/hebi2000/remote-lens/releases/tag/v0.1.4) 获取 Windows 安装包 `Remote-Lens-0.1.4-x64-setup.exe` 或免安装程序 `Remote-Lens-0.1.4.exe`。
 2. 点击「连接服务器」，填写 IP/域名、端口、用户名和密码或私钥。
 3. 首次连接时核对 SSH 主机指纹，确认后连接。
 4. 目录单击选中、双击或按 Enter 进入，点击文件预览。可输入绝对路径；`Ctrl+L` 聚焦路径栏。
@@ -19,8 +19,10 @@
 - PNG、JPEG、WebP、BMP、GIF 图片预览，缩放、原始大小和拖动；上一张/下一张。
 - TIFF/GeoTIFF/BigTIFF 多波段预览，16 位/浮点数据通过解码器读取；RGB 或单波段灰度、百分位/最小最大/自定义拉伸、Gamma、NoData 透明。
 - 主 IFD 链中的多页和内部 overview；显示尺寸、波段数、位深、坐标系、瓦片/条带信息。
-- Python、HTML、JavaScript、JSON、YAML 等源码高亮；文本查找、复制、编码切换和 256 KiB 分段读取。
-- Markdown 源码/排版预览与相对路径图片。HTML 仅以源码查看；不运行远程脚本。
+- Python、HTML、JavaScript、JSON、JSONL/NDJSON、YAML 等源码高亮，支持文本查找、复制、编码切换和 256 KiB 分段读取。
+- Markdown 支持源码、排版预览和相对路径图片。
+- 打开 HTML/HTM 默认显示静态网页，可切换源码。网页中的 PNG、JPEG、WebP、GIF、BMP 按可见区域通过当前 SFTP 会话读取，支持相对路径、上一级和服务器绝对路径。点击指向图片的链接可查看原图并返回。无需另存文件或部署 HTTP 服务。
+- HTML 网页预览支持内联样式和相对路径 CSS。超出 4 MiB 的 HTML 自动切换为分段源码。网页脚本、外部网络资源和 CSS 引用的图片或字体不会加载。
 - 下载文件、进度与取消；复制远程路径；本地文件预览。
 
 ## 超大遥感图像的边界
@@ -33,7 +35,8 @@
 - 首版最多扫描 64 个主 IFD；外置 `.ovr`、SubIFD 金字塔、遥感重投影、矢量叠加、波段运算暂未实现。
 - 百分位拉伸基于当前窗口抽样，各窗口色阶可能不同；需要一致显示时选择自定义范围。RGB 波段编号是文件内序号，不猜测传感器光谱名称。
 - 普通图片限 40 MiB / 4000 万像素；大图请使用 TIFF 专用预览。AVIF 暂不支持。
-- 单目录最多 50,000 项；每屏列表按 300 项分页。文件名要求可用 UTF-8 表示。
+- 远程目录默认按服务器返回顺序显示，每次读取 100 项。滚动到已加载列表末尾附近会自动续读，也可点「加载更多」。浏览目录时只读取文件信息，点击图片后才读取图像内容。
+- 输入名称可即时筛选已加载的项目。按 Enter 或点「搜索整个目录」会继续查找直到目录末尾。点击「名称」或「大小」也会读完整个目录再排序。扫描中可取消，已读取的项目仍可浏览。文件名要求可用 UTF-8 表示。
 
 ## 配置与凭据
 
@@ -59,6 +62,7 @@ npm run test:e2e
 npm run build
 cd src-tauri
 cargo check
+cargo test --release paged_loopback_sftp -- --nocapture
 cd ..
 npm run package
 node scripts/native-smoke.cjs

@@ -9,6 +9,7 @@ export function parentPath(path: string): string { return normalizePath(path + '
 export function extension(name: string): string { return name.split('.').pop()?.toLowerCase() ?? ''; }
 export function fileKind(name: string): 'raster' | 'image' | 'markdown' | 'code' | 'other' {
   const ext = extension(name);
+  if (ext === 'jsonl' || ext === 'ndjson') return 'code';
   if (['tif','tiff','btf','bigtiff'].includes(ext)) return 'raster';
   if (['png','jpg','jpeg','webp','bmp','gif','avif'].includes(ext)) return 'image';
   if (['md','markdown'].includes(ext)) return 'markdown';

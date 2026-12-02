@@ -1,6 +1,6 @@
 [package]
 name = "remote-lens"
-version = "0.1.1"
+version = "0.1.4"
 description = "Lightweight SSH file and geospatial raster viewer"
 edition = "2021"
 
